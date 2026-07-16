@@ -84,7 +84,7 @@ app.get('/Dhakshinesh-dummy-end-point',(req, res) => {
     res.dumyyAPI = WA_PHONE_NUMBER_ID;
     console.log('Endpoint reached');
 
-    return res.sendStatus(200);
+    return res;
 })
 app.listen(PORT, () => console.log(`🚀 Temporary WhatsApp server listening on port ${PORT}  ${WA_PHONE_NUMBER_ID}`));
 
