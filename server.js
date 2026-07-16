@@ -9,37 +9,37 @@ const PORT = process.env.PORT || 3000;
 const { WA_PHONE_NUMBER_ID, WA_ACCESS_TOKEN, WEBHOOK_VERIFY_TOKEN } = process.env;
 
 // 1. ENDPOINT TO SEND A MESSAGE
-app.post('/send', async (req, res) => {
-    const { to, message } = req.body;
+// app.post('/send', async (req, res) => {
+//     const { to, message } = req.body;
 
-    if (!to || !message) {
-        return res.status(400).json({ error: "Missing 'to' (phone number) or 'message' text." });
-    }
+//     if (!to || !message) {
+//         return res.status(400).json({ error: "Missing 'to' (phone number) or 'message' text." });
+//     }
 
-    try {
-        const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
+//     try {
+//         const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
         
-        const payload = {
-            messaging_product: "whatsapp",
-            recipient_type: "individual",
-            to: to, // Format: Country code + number without '+' (e.g., 14155551234)
-            type: "text",
-            text: { body: message }
-        };
+//         const payload = {
+//             messaging_product: "whatsapp",
+//             recipient_type: "individual",
+//             to: to, // Format: Country code + number without '+' (e.g., 14155551234)
+//             type: "text",
+//             text: { body: message }
+//         };
 
-        const response = await axios.post(url, payload, {
-            headers: {
-                'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
-                'Content-Type': 'application/json'
-            }
-        });
+//         const response = await axios.post(url, payload, {
+//             headers: {
+//                 'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
+//                 'Content-Type': 'application/json'
+//             }
+//         });
 
-        res.status(200).json({ success: true, data: response.data });
-    } catch (error) {
-        console.error("Error sending message:", error.response?.data || error.message);
-        res.status(500).json({ success: false, error: error.response?.data || error.message });
-    }
-});
+//         res.status(200).json({ success: true, data: response.data });
+//     } catch (error) {
+//         console.error("Error sending message:", error.response?.data || error.message);
+//         res.status(500).json({ success: false, error: error.response?.data || error.message });
+//     }
+// });
 
 // 2. WEBHOOK VERIFICATION (Meta uses this GET request once when configuring)
 app.get('/webhook', (req, res) => {
@@ -80,3 +80,10 @@ app.post('/webhook', (req, res) => {
 });
 
 app.listen(PORT, () => console.log(`🚀 Temporary WhatsApp server listening on port ${PORT}`));
+
+app.get('Dhakshinesh-dummy-end-point',(req, res) => {
+    res.port = PORT;
+    res.dumyyAPI = WA_PHONE_NUMBER_ID;
+})
+    
+
