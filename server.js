@@ -83,10 +83,11 @@ app.get('/Dhakshinesh-dummy-end-point',async (req, res) => {
     res.port = PORT;
     res.dumyyAPI = WA_PHONE_NUMBER_ID;
     console.log('Endpoint reached');
-    const response  = await axios.get("https://beginnersnest.in/wp-json/wc/v3/orders/6669",{
-        consumer_key: process.env.REST_API_CONSUMER_KEY, consumer_secret: process.env.REST_API_CONSUMER_SECRET
-    })
-    return res.send({port: res.port, wapid: WA_PHONE_NUMBER_ID, reponse: response});
+    const response  = await axios.get("https://beginnersnest.in/wp-json/wc/v3/orders/6669",{params: {
+                consumer_key: process.env.REST_API_CONSUMER_KEY,
+                consumer_secret: process.env.REST_API_CONSUMER_SECRET
+            }})
+    return res.send({port: res.port, wapid: WA_PHONE_NUMBER_ID, reponse: response.data});
 })
 app.listen(PORT, () => console.log(`🚀 Temporary WhatsApp server listening on port ${PORT}  ${WA_PHONE_NUMBER_ID}`));
 
