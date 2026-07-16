@@ -81,7 +81,7 @@ app.post('/webhook', (req, res) => {
 
 app.listen(PORT, () => console.log(`🚀 Temporary WhatsApp server listening on port ${PORT}`));
 
-app.get('Dhakshinesh-dummy-end-point',(req, res) => {
+app.post('Dhakshinesh-dummy-end-point',(req, res) => {
     res.port = PORT;
     res.dumyyAPI = WA_PHONE_NUMBER_ID;
 })
