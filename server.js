@@ -56,26 +56,36 @@ app.get('/webhook', (req, res) => {
 });
 
 // 3. WEBHOOK RECEIVER (Meta delivers incoming messages here)
+// 3. WEBHOOK RECEIVER (Meta delivers updates here)
 app.post('/webhook', (req, res) => {
     const body = req.body;
 
-    // Check if it's a valid WhatsApp webhook payload
     if (body.object === 'whatsapp_business_account') {
-        if (body.entry && body.entry[0].changes && body.entry[0].changes[0].value.messages) {
-            const messageObj = body.entry[0].changes[0].value.messages[0];
-            const from = messageObj.from; // Sender phone number
+        const value = body.entry?.[0]?.changes?.[0]?.value;
+
+        // A. Handle Incoming Messages
+        if (value?.messages?.[0]) {
+            const messageObj = value.messages[0];
+            const from = messageObj.from; // Sender's phone number
             const type = messageObj.type;
 
             if (type === 'text') {
-                const textBody = messageObj.text.body;
-                console.log(`\n📩 New Message received from ${from}: "${textBody}"`);
-                
-                // Optional: Put logic here to auto-respond or trigger custom tasks
+                console.log(`\n📩 New Text from ${from}: "${messageObj.text.body}"`);
+            } else {
+                console.log(`\n📩 Received message of type: ${type} from ${from}`);
             }
         }
+
+        // B. Handle Message Status Updates (sent, delivered, read, failed)
+        if (value?.statuses?.[0]) {
+            const statusObj = value.statuses[0];
+            console.log(`\n📊 Status update for message ${statusObj.id}: ${statusObj.status} (Recipient: ${statusObj.recipient_id})`);
+        }
+
+        // Always acknowledge Meta with 200 OK immediately
         return res.sendStatus(200);
     }
-    
+
     return res.sendStatus(404);
 });
 
