@@ -1,6 +1,9 @@
-require('dotenv').config();
+// require('dotenv').config();
 const mysql = require('mysql2/promise');
 
+if (!process.env.DB_PASSWORD) {
+    console.error('⚠️ WARNING: DB_PASSWORD is undefined! Ensure it is set in Hostinger App Manager.');
+}
 // Create a connection pool
 const db = mysql.createPool({
     host: process.env.DB_HOST,
