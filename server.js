@@ -42,16 +42,32 @@ const { WA_PHONE_NUMBER_ID, WA_ACCESS_TOKEN, WEBHOOK_VERIFY_TOKEN } = process.en
 // });
 
 // 2. WEBHOOK VERIFICATION (Meta uses this GET request once when configuring)
+// 2. WEBHOOK VERIFICATION (Meta uses this GET request once when configuring)
 app.get('/webhook', (req, res) => {
+    // Extract query parameters sent by Meta
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
 
+    console.log(`\n🔍 Received Webhook Verification Request:`);
+    console.log(`- mode: ${mode}`);
+    console.log(`- verify_token: ${token}`);
+    console.log(`- challenge: ${challenge}`);
+
+    // Verify mode and token match your .env variable
     if (mode === 'subscribe' && token === WEBHOOK_VERIFY_TOKEN) {
-        console.log('Webhook successfully verified by Meta!');
-        return res.status(200).send(challenge);
+        if (!challenge) {
+            console.warn('⚠️ Verification match, but hub.challenge was missing in the request.');
+            return res.status(400).send('Missing hub.challenge query parameter');
+        }
+
+        console.log('✅ Webhook successfully verified by Meta!');
+        
+        // Force header to plain text and return the raw challenge string
+        return res.status(200).type('text/plain').send(String(challenge));
     }
-    
+
+    console.error('❌ Webhook verification failed: Token mismatch or invalid hub.mode');
     return res.sendStatus(403);
 });
 
