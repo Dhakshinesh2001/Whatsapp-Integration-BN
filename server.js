@@ -1,123 +1,227 @@
 require('dotenv').config();
-const db = require('./db');
 const express = require('express');
 const axios = require('axios');
+const crypto = require('crypto');
+const { logWebhookPayload, logWhatsAppPayload } = require('./db');
 
 const app = express();
-app.use(express.json());
+
+// Capture raw body for WooCommerce HMAC verification
+app.use(express.json({
+    verify: (req, res, buf) => {
+        req.rawBody = buf;
+    }
+}));
+app.use(express.urlencoded({ extended: true }));
 
 const PORT = process.env.PORT || 3000;
-const { WA_PHONE_NUMBER_ID, WA_ACCESS_TOKEN, WEBHOOK_VERIFY_TOKEN } = process.env;
+const { 
+    WA_PHONE_NUMBER_ID, 
+    WA_ACCESS_TOKEN, 
+    WEBHOOK_VERIFY_TOKEN, 
+    WC_WEBHOOK_SECRET 
+} = process.env;
 
-// 1. ENDPOINT TO SEND A MESSAGE
-// app.post('/send', async (req, res) => {
-//     const { to, message } = req.body;
+// Global Console Logging Middleware
+app.use((req, res, next) => {
+    console.log('\n--------------------------------------------------');
+    console.log(`📥 [${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
+    console.log('📌 Headers:', JSON.stringify(req.headers, null, 2));
+    console.log('📦 Body:', JSON.stringify(req.body, null, 2));
+    console.log('--------------------------------------------------\n');
+    next();
+});
 
-//     if (!to || !message) {
-//         return res.status(400).json({ error: "Missing 'to' (phone number) or 'message' text." });
-//     }
+/**
+ * Helper: Verify WooCommerce Webhook Signature
+ */
+function verifyWooCommerceSignature(req) {
+    if (!WC_WEBHOOK_SECRET) return true;
+    const signatureHeader = req.headers['x-wc-webhook-signature'];
+    if (!signatureHeader || !req.rawBody) return false;
 
-//     try {
-//         const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
-        
-//         const payload = {
-//             messaging_product: "whatsapp",
-//             recipient_type: "individual",
-//             to: to, // Format: Country code + number without '+' (e.g., 14155551234)
-//             type: "text",
-//             text: { body: message }
-//         };
+    const expectedSignature = crypto
+        .createHmac('sha256', WC_WEBHOOK_SECRET)
+        .update(req.rawBody)
+        .digest('base64');
 
-//         const response = await axios.post(url, payload, {
-//             headers: {
-//                 'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
-//                 'Content-Type': 'application/json'
-//             }
-//         });
+    return crypto.timingSafeEqual(
+        Buffer.from(signatureHeader),
+        Buffer.from(expectedSignature)
+    );
+}
 
-//         res.status(200).json({ success: true, data: response.data });
-//     } catch (error) {
-//         console.error("Error sending message:", error.response?.data || error.message);
-//         res.status(500).json({ success: false, error: error.response?.data || error.message });
-//     }
-// });
+/**
+ * Helper: Send WhatsApp Notification & Log Outbound Payload
+ */
+async function sendWhatsAppTemplateNotification(toPhone, customerName, orderId, orderTotal) {
+    if (!WA_PHONE_NUMBER_ID || !WA_ACCESS_TOKEN) {
+        console.warn('⚠️ WhatsApp credentials missing in .env; skipping message.');
+        return;
+    }
 
-// 2. WEBHOOK VERIFICATION (Meta uses this GET request once when configuring)
-// 2. WEBHOOK VERIFICATION (Meta uses this GET request once when configuring)
+    const formattedPhone = String(toPhone).replace(/\D/g, '');
+    const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
+
+    const payload = {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: formattedPhone,
+        type: 'template',
+        template: {
+            name: process.env.WA_TEMPLATE_NAME || 'order_confirmation',
+            language: { code: process.env.WA_TEMPLATE_LANG || 'en_US' },
+            components: [
+                {
+                    type: 'body',
+                    parameters: [
+                        { type: 'text', text: customerName },
+                        { type: 'text', text: String(orderId) },
+                        { type: 'text', text: String(orderTotal) }
+                    ]
+                }
+            ]
+        }
+    };
+
+    try {
+        // const response = await axios.post(url, payload, {
+        //     headers: {
+        //         'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
+        //         'Content-Type': 'application/json'
+        //     }
+        // });
+
+        console.log(`✅ WhatsApp notification sent to ${formattedPhone}. Message ID: ${response.data.messages?.[0]?.id}`);
+
+        // 💾 Log Successful Outbound Request to MySQL
+        await logWhatsAppPayload({
+            recipient: formattedPhone,
+            payload: { request: payload, response: response.data || null },
+            statusCode: response.status,
+            orderId: orderId
+        });
+
+    } catch (error) {
+        const errData = error.response?.data || error.message;
+        console.error('❌ Failed to send WhatsApp message:', errData);
+
+        // 💾 Log Failed Outbound Request to MySQL
+        await logWhatsAppPayload({
+            recipient: formattedPhone,
+            payload: { request: payload, error: errData },
+            statusCode: error.response?.status || 500,
+            errorMessage: JSON.stringify(errData),
+            orderId: orderId
+        });
+    }
+}
+
+// Webhook Handler
+async function handleWebhookPayload(req, res) {
+    const body = req.body;
+    const wcTopic = req.headers['x-wc-webhook-topic'];
+
+    // 1. Ignore WP REST API error responses
+    if (body && body.code === 'rest_no_route') {
+        console.warn('⚠️ Received WP REST 404 payload on webhook endpoint. Ignoring.');
+        return res.status(200).send('Ignored WP REST error payload');
+    }
+
+    // 2. WooCommerce Webhooks Processing
+    if (wcTopic || (body && body.id && body.billing)) {
+        if (!verifyWooCommerceSignature(req)) {
+            console.error('⛔ Invalid WooCommerce Webhook Signature.');
+            
+            // Log HMAC Failure
+            await logWebhookPayload({
+                source: 'woocommerce',
+                eventType: wcTopic || 'unknown',
+                payload: body,
+                statusCode: 401,
+                errorMessage: 'Invalid HMAC Signature'
+            });
+
+            return res.status(401).send('Invalid HMAC Signature');
+        }
+
+        // Handle WooCommerce Ping/Handshake event
+        if (body.webhook_id) {
+            console.log(`🔔 WooCommerce Ping received! Webhook ID: ${body.webhook_id}`);
+            
+            await logWebhookPayload({
+                source: 'woocommerce',
+                eventType: 'ping',
+                payload: body
+            });
+
+            return res.status(200).send('Ping Acknowledged');
+        }
+
+        const orderId = body.id;
+        const status = body.status;
+        const customerFirstName = body.billing?.first_name || 'Customer';
+        const customerLastName = body.billing?.last_name || '';
+        const fullCustomerName = `${customerFirstName} ${customerLastName}`.trim();
+        const phone = body.billing?.phone;
+        const total = `${body.currency_symbol || '$'}${body.total}`;
+
+        console.log(`🛒 Order #${orderId} - Status: ${status}`);
+        console.log(`👤 Customer: ${fullCustomerName} | Phone: ${phone || 'N/A'}`);
+
+        // 💾 Log WooCommerce Order Webhook to MySQL
+        await logWebhookPayload({
+            source: 'woocommerce',
+            eventType: wcTopic || `order.${status}`,
+            orderId: orderId,
+            recipient: phone,
+            payload: body
+        });
+
+        // Trigger WhatsApp Notification
+        if (phone && (wcTopic === 'order.created' || status === 'processing' || status === 'pending')) {
+            sendWhatsAppTemplateNotification(phone, customerFirstName, orderId, total);
+        }
+
+        return res.status(200).send('WooCommerce Event Processed');
+    }
+
+    // 3. Meta WhatsApp Inbound Webhook Processing
+    if (body && body.object === 'whatsapp_business_account') {
+        // 💾 Log WhatsApp Inbound Callback to MySQL
+        await logWebhookPayload({
+            source: 'whatsapp_inbound',
+            eventType: 'incoming_message_or_status',
+            payload: body
+        });
+
+        return res.sendStatus(200);
+    }
+
+    // Catch-all fallthrough log
+    await logWebhookPayload({
+        source: 'generic',
+        eventType: 'unknown',
+        payload: body
+    });
+
+    return res.status(200).send('Payload Logged');
+}
+
+// Meta Webhook Verification Challenge (GET)
 app.get('/webhook', (req, res) => {
-    // Extract query parameters sent by Meta
     const mode = req.query['hub.mode'];
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
 
-    console.log(`\n🔍 Received Webhook Verification Request:`);
-    console.log(`- mode: ${mode}`);
-    console.log(`- verify_token: ${token}`);
-    console.log(`- challenge: ${challenge}`);
-
-    // Verify mode and token match your .env variable
     if (mode === 'subscribe' && token === WEBHOOK_VERIFY_TOKEN) {
-        if (!challenge) {
-            console.warn('⚠️ Verification match, but hub.challenge was missing in the request.');
-            return res.status(400).send('Missing hub.challenge query parameter');
-        }
-
-        console.log('✅ Webhook successfully verified by Meta!');
-        
-        // Force header to plain text and return the raw challenge string
+        console.log('✅ Meta Webhook Verification successful.');
         return res.status(200).type('text/plain').send(String(challenge));
     }
-
-    console.error('❌ Webhook verification failed: Token mismatch or invalid hub.mode');
     return res.sendStatus(403);
 });
 
-// 3. WEBHOOK RECEIVER (Meta delivers incoming messages here)
-// 3. WEBHOOK RECEIVER (Meta delivers updates here)
-app.post('/webhook', (req, res) => {
-    const body = req.body;
+app.post('/webhook', handleWebhookPayload);
+app.post('/', handleWebhookPayload);
 
-    if (body.object === 'whatsapp_business_account') {
-        const value = body.entry?.[0]?.changes?.[0]?.value;
-
-        // A. Handle Incoming Messages
-        if (value?.messages?.[0]) {
-            const messageObj = value.messages[0];
-            const from = messageObj.from; // Sender's phone number
-            const type = messageObj.type;
-
-            if (type === 'text') {
-                console.log(`\n📩 New Text from ${from}: "${messageObj.text.body}"`);
-            } else {
-                console.log(`\n📩 Received message of type: ${type} from ${from}`);
-            }
-        }
-
-        // B. Handle Message Status Updates (sent, delivered, read, failed)
-        if (value?.statuses?.[0]) {
-            const statusObj = value.statuses[0];
-            console.log(`\n📊 Status update for message ${statusObj.id}: ${statusObj.status} (Recipient: ${statusObj.recipient_id})`);
-        }
-
-        // Always acknowledge Meta with 200 OK immediately
-        return res.sendStatus(200);
-    }
-
-    return res.sendStatus(404);
-});
-
-app.get('/Dhakshinesh-dummy-end-point',async (req, res) => {
-    res.port = PORT;
-    res.dumyyAPI = WA_PHONE_NUMBER_ID;
-    console.log('Endpoint reached');
-    const response  = await axios.get("https://beginnersnest.in/wp-json/wc/v3/orders/6669",{params: {
-                consumer_key: process.env.REST_API_CONSUMER_KEY,
-                consumer_secret: process.env.REST_API_CONSUMER_SECRET
-            }})
-    return res.send({port: res.port, wapid: WA_PHONE_NUMBER_ID, reponse: response.data});
-})
-app.listen(PORT, () => console.log(`🚀 Temporary WhatsApp server listening on port ${PORT}  ${WA_PHONE_NUMBER_ID}`));
-
-
-    
-
+app.listen(PORT, () => console.log(`🚀 Webhook server listening on port ${PORT}`));
