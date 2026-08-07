@@ -3,7 +3,6 @@ const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
 const { logWebhookPayload, logWhatsAppPayload } = require('./db');
-const { stat } = require('fs');
 
 const app = express();
 
@@ -20,7 +19,11 @@ const {
     WA_PHONE_NUMBER_ID,
     WA_ACCESS_TOKEN,
     WEBHOOK_VERIFY_TOKEN,
-    WC_WEBHOOK_SECRET
+    WC_WEBHOOK_SECRET,
+    WC_STORE_URL = 'https://beginnersnest.in',
+    WC_REST_API_CONSUMER_KEY,
+    WC_REST_API_CONSUMER_SECRET,
+    DEFAULT_COUNTRY_CODE = '91'
 } = process.env;
 
 // Global Console Logging Middleware
@@ -34,110 +37,70 @@ app.use((req, res, next) => {
 });
 
 /**
- * Helper: Verify WooCommerce Webhook Signature
+ * Helper: Formats raw phone number to valid E.164 standard without '+' for Meta WhatsApp API.
+ */
+function formatPhoneNumber(phone, defaultCountryCode = '91') {
+    if (!phone) return null;
+
+    let cleaned = String(phone).replace(/\D/g, '');
+    cleaned = cleaned.replace(/^0+/, '');
+
+    if (cleaned.length === 10) {
+        cleaned = `${defaultCountryCode}${cleaned}`;
+    }
+
+    if (cleaned.length < 11 || cleaned.length > 15) {
+        console.warn(`⚠️ Invalid phone number length for "${phone}": formatted as "${cleaned}"`);
+        return null;
+    }
+
+    return cleaned;
+}
+
+/**
+ * Helper: Safely Verify WooCommerce Webhook Signature
  */
 function verifyWooCommerceSignature(req) {
     if (!WC_WEBHOOK_SECRET) return true;
     const signatureHeader = req.headers['x-wc-webhook-signature'];
     if (!signatureHeader || !req.rawBody) return false;
 
-    const expectedSignature = crypto
-        .createHmac('sha256', WC_WEBHOOK_SECRET)
-        .update(req.rawBody)
-        .digest('base64');
+    try {
+        const expectedSignature = crypto
+            .createHmac('sha256', WC_WEBHOOK_SECRET)
+            .update(req.rawBody)
+            .digest('base64');
 
-    return crypto.timingSafeEqual(
-        Buffer.from(signatureHeader),
-        Buffer.from(expectedSignature)
-    );
+        const sigBuffer = Buffer.from(signatureHeader, 'utf8');
+        const expectedBuffer = Buffer.from(expectedSignature, 'utf8');
+
+        if (sigBuffer.length !== expectedBuffer.length) {
+            return false;
+        }
+
+        return crypto.timingSafeEqual(sigBuffer, expectedBuffer);
+    } catch (err) {
+        console.error('Signature verification error:', err.message);
+        return false;
+    }
 }
 
 /**
- * Helper: Send WhatsApp Notification & Log Outbound Payload
+ * Helper: Fetch Order Data and Send WhatsApp Notification
  */
-async function sendWhatsAppTemplateNotification(toPhone, customerName, orderId, orderTotal) {
-    if (!WA_PHONE_NUMBER_ID || !WA_ACCESS_TOKEN) {
-        console.warn('⚠️ WhatsApp credentials missing in .env; skipping message.');
-        return;
-    }
-
-    const formattedPhone = String(toPhone).replace(/\D/g, '');
-    const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
-
-    const payload = {
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        to: formattedPhone,
-        type: 'template',
-        template: {
-            name: process.env.WA_TEMPLATE_NAME || 'order_confirmation',
-            language: { code: process.env.WA_TEMPLATE_LANG || 'en_US' },
-            components: [
-                {
-                    type: 'body',
-                    parameters: [
-                        { type: 'text', text: customerName },
-                        { type: 'text', text: String(orderId) },
-                        { type: 'text', text: String(orderTotal) }
-                    ]
-                }
-            ]
-        }
-    };
-
-    try {
-        // const response = await axios.post(url, payload, {
-        //     headers: {
-        //         'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
-        //         'Content-Type': 'application/json'
-        //     }
-        // });
-
-        console.log(`✅ WhatsApp notification sent to ${formattedPhone}. Message ID: ${response.data.messages?.[0]?.id}`);
-
-        // 💾 Log Successful Outbound Request to MySQL
-        await logWhatsAppPayload({
-            recipient: formattedPhone,
-            payload: { request: payload, response: response.data || null },
-            statusCode: response.status,
-            orderId: orderId
-        });
-
-    } catch (error) {
-        const errData = error.response?.data || error.message;
-        console.error('❌ Failed to send WhatsApp message:', errData);
-
-        // 💾 Log Failed Outbound Request to MySQL
-        await logWhatsAppPayload({
-            recipient: formattedPhone,
-            payload: { request: payload, error: errData },
-            statusCode: error.response?.status || 500,
-            errorMessage: JSON.stringify(errData),
-            orderId: orderId
-        });
-    }
-}
-
 async function sendWhatsAppTemplateNotificationWithRestApiCall(toPhone, old_status, status, orderId, name) {
     if (!WA_PHONE_NUMBER_ID || !WA_ACCESS_TOKEN) {
         console.warn('⚠️ WhatsApp credentials missing in .env; skipping message.');
         return;
     }
 
-    const formattedPhone = String(toPhone).replace(/\D/g, '');
-    const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
-    const orderData = await axios.get(`https://beginnersnest.in/wp-json/wc/v3/orders/${orderId}`, {
-        // Axios appends this as ?role=admin&active=true to the URL
-        params: {
-            consumer_key: process.env.WC_REST_API_CONSUMER_KEY,
-            consumer_secret: process.env.WC_REST_API_CONSUMER_SECRET,
-        }
-    });
+    const formattedPhone = formatPhoneNumber(toPhone, DEFAULT_COUNTRY_CODE);
+    if (!formattedPhone) {
+        console.warn(`⚠️ Invalid or missing phone number (${toPhone}) for Order #${orderId}; skipping WhatsApp message.`);
+        return;
+    }
 
-    // console.log( "ORDER DATA", orderData );
-    //SHIPPED NOTIFICATION
-    let template_name;
-    let template_lang;
+    const url = `https://graph.facebook.com/v22.0/${WA_PHONE_NUMBER_ID}/messages`;
 
     let payload = {
         messaging_product: 'whatsapp',
@@ -150,324 +113,158 @@ async function sendWhatsAppTemplateNotificationWithRestApiCall(toPhone, old_stat
             components: []
         }
     };
-    //ORDER PLACED
-    if ((status === 'processing') && old_status !== status) {
-        template_name = process.env.WA_TEMPLATE_ORDER_CONFIRMATION;
-        template_lang = 'en_US';
-        payload.template.name = process.env.WA_TEMPLATE_ORDER_CONFIRMATION;
-        payload.template.language.code = 'en_US';
-        payload.template.components = [
-            {
-                type: 'body',
-                "parameters": [
-                    {
-                        "type": "text",
-                        "parameter_name": "name",
-                        "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                    },
-                    {
-                        "type": "text",
-                        "parameter_name": "order_number",
-                        "text": orderId
-                    }
-                ]
+
+    try {
+        // Fetch order details from WooCommerce REST API
+        const orderResponse = await axios.get(`${WC_STORE_URL}/wp-json/wc/v3/orders/${orderId}`, {
+            params: {
+                consumer_key: WC_REST_API_CONSUMER_KEY,
+                consumer_secret: WC_REST_API_CONSUMER_SECRET,
             },
-            {
-                type: "button",
-                sub_type: "url",
-                index: "0", // 0 corresponds to the first button in your template
-                parameters: [
-                    {
-                        type: "text",
-                        parameter_name: "order_number", // Match the URL variable name from Meta Manager
-                        text: orderId
-                    }
-                ]
-            }
-        ];
+            timeout: 8000
+        });
+        const orderData = orderResponse.data;
 
-    }
-
-    //ORDER SHIPPED
-    else if ((status === 'shipped' || status === 'completed') && old_status === 'processing') {
-
-        const awb = orderData.data.meta_data.find(item => item.key === 'awb')?.value;
-        //   console.log("AWB:",awb);
-        const track_url = orderData.data.meta_data.find(item => item.key === 'track_url')?.value;
-        //   console.log("track_url:", track_url);
-
-        if (awb && track_url) {
-            template_lang = 'en_US'
-            template_name = process.env.WA_TEMPLATE_ORDER_SHIPPED_SHIPROCKET;
-            payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_SHIPROCKET;
+        // 1. ORDER CONFIRMATION
+        if (status === 'processing' && old_status !== status) {
+            payload.template.name = process.env.WA_TEMPLATE_ORDER_CONFIRMATION;
             payload.template.language.code = 'en_US';
             payload.template.components = [
                 {
                     type: 'body',
-                    "parameters": [
-                        {
-                            "type": "text",
-                            "parameter_name": "name",
-                            "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                        },
-                        {
-                            "type": "text",
-                            "parameter_name": "order_number",
-                            "text": orderId
-                        },
-                        {
-                            "type": "text",
-                            "parameter_name": "tracking_number",
-                            "text": awb
-                        }
-
+                    parameters: [
+                        { type: 'text', parameter_name: 'name', text: name },
+                        { type: 'text', parameter_name: 'order_number', text: String(orderId) }
                     ]
                 },
                 {
-                    type: "button",
-                    sub_type: "url",
-                    index: "0", // 0 corresponds to the first button in your template
+                    type: 'button',
+                    sub_type: 'url',
+                    index: '0',
                     parameters: [
-                        {
-                            type: "text",
-                            parameter_name: "awb_number", // Match the URL variable name from Meta Manager
-                            text: awb
-                        }
+                        { type: 'text', parameter_name: 'order_number', text: String(orderId) }
                     ]
                 }
             ];
-
         }
-        else {//NON SHIPROCKET
-            const shipmentData = await axios.get(`https://beginnersnest.in/wp-json/wc/v3/orders/${orderId}/shipment-trackings`,
-                {
-                    params: {
-                        consumer_key: process.env.WC_REST_API_CONSUMER_KEY,
-                        consumer_secret: process.env.WC_REST_API_CONSUMER_SECRET,
+
+        // 2. ORDER SHIPPED
+        else if ((status === 'shipped' || status === 'completed') && old_status === 'processing') {
+            const awb = orderData.meta_data?.find(item => item.key === 'awb')?.value;
+            const track_url = orderData.meta_data?.find(item => item.key === 'track_url')?.value;
+
+            if (awb && track_url) {
+                // Shiprocket / Standard AWB
+                payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_SHIPROCKET;
+                payload.template.language.code = 'en_US';
+                payload.template.components = [
+                    {
+                        type: 'body',
+                        parameters: [
+                            { type: 'text', parameter_name: 'name', text: name },
+                            { type: 'text', parameter_name: 'order_number', text: String(orderId) },
+                            { type: 'text', parameter_name: 'tracking_number', text: String(awb) }
+                        ]
+                    },
+                    {
+                        type: 'button',
+                        sub_type: 'url',
+                        index: '0',
+                        parameters: [
+                            { type: 'text', parameter_name: 'awb_number', text: String(awb) }
+                        ]
                     }
-                });
-
-            if (shipmentData.data) {
-                if (shipmentData.data[0].tracking_provider === 'Shree Anjani Courier') {
-                    template_lang = 'en_US';
-                    template_name = 'bn_order_shipped_anjani';
-                    payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_ANJANI;
-                    payload.template.language.code = 'en_US';
-                    payload.template.components = [
-                        {
-                            type: 'body',
-                            "parameters": [
-                                {
-                                    "type": "text",
-                                    "parameter_name": "name",
-                                    "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "order_number",
-                                    "text": orderId
-                                },
-                                // {
-                                //     "type": "text",
-                                //     "parameter_name": "tracking_number",
-                                //     "text": awb
-                                // }
-
-                            ]
+                ];
+            } else {
+                // Non-Shiprocket (Advanced Shipment Tracking plugin fallback)
+                let tracking = null;
+                try {
+                    const shipmentResponse = await axios.get(`${WC_STORE_URL}/wp-json/wc/v3/orders/${orderId}/shipment-trackings`, {
+                        params: {
+                            consumer_key: WC_REST_API_CONSUMER_KEY,
+                            consumer_secret: WC_REST_API_CONSUMER_SECRET,
                         },
-                        {
-                            type: "button",
-                            sub_type: "url",
-                            index: "0", // 0 corresponds to the first button in your template
-                            parameters: [
-                                {
-                                    type: "text",
-                                    parameter_name: "awb_number", // Match the URL variable name from Meta Manager
-                                    text: shipmentData.data.tracking_number
-                                }
-                            ]
+                        timeout: 8000
+                    });
+                    tracking = Array.isArray(shipmentResponse.data) ? shipmentResponse.data[0] : null;
+                } catch (shipmentErr) {
+                    console.warn(`⚠️ Could not fetch AST tracking data for order #${orderId}: ${shipmentErr.message}`);
+                }
+
+                if (tracking) {
+                    const provider = tracking.tracking_provider;
+                    const trackingNum = tracking.tracking_number;
+
+                    const providerTemplates = {
+                        'Shree Anjani Courier': { name: process.env.WA_TEMPLATE_ORDER_SHIPPED_ANJANI, lang: 'en_US', hasButton: true },
+                        'DTDC': { name: process.env.WA_TEMPLATE_ORDER_SHIPPED_DTDC, lang: 'en', hasButton: false },
+                        'India Post': { name: process.env.WA_TEMPLATE_ORDER_SHIPPED_INDIA_POST, lang: 'en', hasButton: false },
+                        'Franch Express': { name: process.env.WA_TEMPLATE_ORDER_SHIPPED_FRANCH_EXPRESS, lang: 'en', hasButton: false }
+                    };
+
+                    const matchedProvider = providerTemplates[provider];
+
+                    if (matchedProvider) {
+                        payload.template.name = matchedProvider.name;
+                        payload.template.language.code = matchedProvider.lang;
+
+                        payload.template.components = [
+                            {
+                                type: 'body',
+                                parameters: [
+                                    { type: 'text', parameter_name: 'name', text: name },
+                                    { type: 'text', parameter_name: 'order_number', text: String(orderId) },
+                                    ...(matchedProvider.hasButton ? [] : [{ type: 'text', parameter_name: 'tracking_number', text: String(trackingNum) }])
+                                ]
+                            }
+                        ];
+
+                        if (matchedProvider.hasButton) {
+                            payload.template.components.push({
+                                type: 'button',
+                                sub_type: 'url',
+                                index: '0',
+                                parameters: [
+                                    { type: 'text', parameter_name: 'awb_number', text: String(trackingNum) }
+                                ]
+                            });
                         }
-                    ];
-
-                }
-                else if (shipmentData.data[0].tracking_provider === 'DTDC') {
-                    template_lang = 'en';
-                    template_name = 'bn_order_shipped_dtdc';
-                    payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_DTDC;
-                    payload.template.language.code = 'en';
-                    payload.template.components = [
-                        {
-                            type: 'body',
-                            "parameters": [
-                                {
-                                    "type": "text",
-                                    "parameter_name": "name",
-                                    "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "order_number",
-                                    "text": orderId
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "tracking_number",
-                                    "text": shipmentData.data.tracking_number
-                                }
-
-                            ]
-                        },
-                        // {
-                        //     type: "button",
-                        //     sub_type: "url",
-                        //     index: "0", // 0 corresponds to the first button in your template
-                        //     parameters: [
-                        //         {
-                        //             type: "text",
-                        //             parameter_name: "awb_number", // Match the URL variable name from Meta Manager
-                        //             text: shipmentData.data.tracking_number
-                        //         }
-                        //     ]
-                        // }
-                    ];
-
-                }
-                else if (shipmentData.data[0].tracking_provider === 'India Post') {
-                    template_lang = 'en';
-                    template_name = 'bn_order_shipped_indiapost';
-                    payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_INDIA_POST;
-                    payload.template.language.code = 'en';
-                    payload.template.components = [
-                        {
-                            type: 'body',
-                            "parameters": [
-                                {
-                                    "type": "text",
-                                    "parameter_name": "name",
-                                    "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "order_number",
-                                    "text": orderId
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "tracking_number",
-                                    "text": shipmentData.data.tracking_number
-                                }
-
-                            ]
-                        },
-                        // {
-                        //     type: "button",
-                        //     sub_type: "url",
-                        //     index: "0", // 0 corresponds to the first button in your template
-                        //     parameters: [
-                        //         {
-                        //             type: "text",
-                        //             parameter_name: "awb_number", // Match the URL variable name from Meta Manager
-                        //             text: shipmentData.data.tracking_number
-                        //         }
-                        //     ]
-                        // }
-                    ];
-
-                }else if (shipmentData.data[0].tracking_provider === 'Franch Express') {
-                    template_lang = 'en';
-                    template_name = 'bn_order_shipped_franch_express';
-                    payload.template.name = process.env.WA_TEMPLATE_ORDER_SHIPPED_FRANCH_EXPRESS;
-                    payload.template.language.code = 'en';
-                    payload.template.components = [
-                        {
-                            type: 'body',
-                            "parameters": [
-                                {
-                                    "type": "text",
-                                    "parameter_name": "name",
-                                    "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "order_number",
-                                    "text": orderId
-                                },
-                                {
-                                    "type": "text",
-                                    "parameter_name": "tracking_number",
-                                    "text": shipmentData.data.tracking_number
-                                }
-
-                            ]
-                        },
-                        // {
-                        //     type: "button",
-                        //     sub_type: "url",
-                        //     index: "0", // 0 corresponds to the first button in your template
-                        //     parameters: [
-                        //         {
-                        //             type: "text",
-                        //             parameter_name: "awb_number", // Match the URL variable name from Meta Manager
-                        //             text: shipmentData.data.tracking_number
-                        //         }
-                        //     ]
-                        // }
-                    ];
-
+                    }
                 }
             }
         }
-    }
 
-    //ORDER DELIVERED
+        // 3. ORDER DELIVERED
+        else if (status === 'delivered') {
+            payload.template.name = process.env.WA_TEMPLATE_ORDER_DELIVERED;
+            payload.template.language.code = 'en';
+            payload.template.components = [
+                {
+                    type: 'body',
+                    parameters: [
+                        { type: 'text', parameter_name: 'name', text: name },
+                        { type: 'text', parameter_name: 'order_number', text: String(orderId) }
+                    ]
+                }
+            ];
+        }
 
-    else if (status === 'delivered'){
-        template_name = process.env.WA_TEMPLATE_ORDER_DELIVERED;
-        template_lang = 'en';
-        payload.template.name = process.env.WA_TEMPLATE_ORDER_DELIVERED;
-        payload.template.language.code = 'en';
-        payload.template.components = [
-            {
-                type: 'body',
-                "parameters": [
-                    {
-                        "type": "text",
-                        "parameter_name": "name",
-                        "text": name// https://beginnersnest.in/my-account/view-order/6669/
-                    },
-                    {
-                        "type": "text",
-                        "parameter_name": "order_number",
-                        "text": orderId
-                    }
-                ]
-            },
-            // {
-            //     type: "button",
-            //     sub_type: "url",
-            //     index: "0", // 0 corresponds to the first button in your template
-            //     parameters: [
-            //         {
-            //             type: "text",
-            //             parameter_name: "order_number", // Match the URL variable name from Meta Manager
-            //             text: orderId
-            //         }
-            //     ]
-            // }
-        ];
-    }
+        // Check if a template matched
+        if (!payload.template.name) {
+            console.log(`ℹ️ No matching template condition for status: "${status}" (Old Status: "${old_status}"). Skipping WhatsApp message.`);
+            return;
+        }
 
-    try {
         const response = await axios.post(url, payload, {
             headers: {
                 'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
                 'Content-Type': 'application/json'
-            }
+            },
+            timeout: 8000
         });
 
         console.log(`✅ WhatsApp notification sent to ${formattedPhone}. Message ID: ${response.data.messages?.[0]?.id}`);
 
-        // 💾 Log Successful Outbound Request to MySQL
         await logWhatsAppPayload({
             recipient: formattedPhone,
             payload: { request: payload, response: response.data || null },
@@ -475,16 +272,32 @@ async function sendWhatsAppTemplateNotificationWithRestApiCall(toPhone, old_stat
             orderId: orderId
         });
 
+        if (process.env.DK_DUPLCATE_NUMBER) {
+            payload.to = process.env.DK_DUPLCATE_NUMBER;
+            try {
+                await axios.post(url, payload, {
+                    headers: {
+                        'Authorization': `Bearer ${WA_ACCESS_TOKEN}`,
+                        'Content-Type': 'application/json'
+                    },
+                    timeout: 8000
+                });
+            }
+            catch (error) {
+                const errData = error.response?.data || error.message;
+                console.error('❌ Failed to process or send WhatsApp message:', errData);
+            }
+        }
+
     } catch (error) {
         const errData = error.response?.data || error.message;
-        console.error('❌ Failed to send WhatsApp message:', errData);
+        console.error('❌ Failed to process or send WhatsApp message:', errData);
 
-        // 💾 Log Failed Outbound Request to MySQL
         await logWhatsAppPayload({
             recipient: formattedPhone,
             payload: { request: payload, error: errData },
             statusCode: error.response?.status || 500,
-            errorMessage: JSON.stringify(errData),
+            errorMessage: typeof errData === 'object' ? JSON.stringify(errData) : errData,
             orderId: orderId
         });
     }
@@ -502,14 +315,13 @@ async function handleWebhookPayload(req, res) {
     }
 
     // 2. WooCommerce Webhooks Processing
-    if (wcTopic || (body && body.id && body.billing)) {
+    if (wcTopic || (body && (body.order_id || body.id) && body.billing)) {
         if (!verifyWooCommerceSignature(req)) {
             console.error('⛔ Invalid WooCommerce Webhook Signature.');
 
-            // Log HMAC Failure
             await logWebhookPayload({
                 source: 'woocommerce',
-                eventType: wcTopic || 'webhookX',
+                eventType: wcTopic || 'unknown',
                 payload: body,
                 statusCode: 401,
                 errorMessage: 'Invalid HMAC Signature'
@@ -538,12 +350,10 @@ async function handleWebhookPayload(req, res) {
         const customerLastName = body.billing?.last_name || '';
         const fullCustomerName = `${customerFirstName} ${customerLastName}`.trim();
         const phone = body.billing?.phone;
-        const total = `${body.currency_symbol || '$'}${body.total}`;
 
-        console.log(`🛒 Order #${orderId} - Status: ${status}`);
+        console.log(`🛒 Order #${orderId} - Status: ${status} (Old Status: ${old_status || 'N/A'})`);
         console.log(`👤 Customer: ${fullCustomerName} | Phone: ${phone || 'N/A'}`);
 
-        // 💾 Log WooCommerce Order Webhook to MySQL
         await logWebhookPayload({
             source: 'woocommerce',
             eventType: wcTopic || `order.${status}`,
@@ -552,15 +362,10 @@ async function handleWebhookPayload(req, res) {
             payload: body
         });
 
-
-
-        // Trigger WhatsApp Notification
-        // if (phone && (wcTopic === 'order.created' || status === 'processing' || status === 'pending')) {
-        //     sendWhatsAppTemplateNotification(phone, customerFirstName, orderId, total);
-        // }
-
-        if (phone && (wcTopic === 'webhookX')) {
-            sendWhatsAppTemplateNotificationWithRestApiCall(phone, old_status, status, orderId, fullCustomerName);
+        // Trigger WhatsApp Notification asynchronously
+        if (phone) {
+            sendWhatsAppTemplateNotificationWithRestApiCall(phone, old_status, status, orderId, fullCustomerName)
+                .catch(err => console.error('Background Execution Error:', err));
         }
 
         return res.status(200).send('WooCommerce Event Processed');
@@ -568,7 +373,6 @@ async function handleWebhookPayload(req, res) {
 
     // 3. Meta WhatsApp Inbound Webhook Processing
     if (body && body.object === 'whatsapp_business_account') {
-        // 💾 Log WhatsApp Inbound Callback to MySQL
         await logWebhookPayload({
             source: 'whatsapp_inbound',
             eventType: 'incoming_message_or_status',
