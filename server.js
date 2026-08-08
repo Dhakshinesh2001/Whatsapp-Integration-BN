@@ -272,9 +272,9 @@ async function sendWhatsAppTemplateNotificationWithRestApiCall(toPhone, old_stat
             orderId: orderId
         });
 
-        if (process.env.DK_DUPLCATE_NUMBER) {
+        if (process.env.DK_DUPLICATE_NUMBER) {
             console.log("duplicating");
-            payload.to = process.env.DK_DUPLCATE_NUMBER;
+            payload.to = process.env.DK_DUPLICATE_NUMBER;
             try {
                const res = await axios.post(url, payload, {
                     headers: {
@@ -284,7 +284,7 @@ async function sendWhatsAppTemplateNotificationWithRestApiCall(toPhone, old_stat
                     timeout: 8000
                 });
 
-                console.log(`✅ WhatsApp notification sent to Dhakshinesh. Message ID: ${res.data.messages?.[0]?.id}`,res);
+                console.log(`✅ WhatsApp notification sent to Dhakshinesh. Message ID: ${res.data.messages?.[0]?.id}`,"status:",res.status);
             }
             catch (error) {
                 const errData = error.response?.data || error.message;
